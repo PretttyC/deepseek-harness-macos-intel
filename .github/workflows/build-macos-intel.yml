@@ -152,20 +152,38 @@ jobs:
 
           本仓库仅发布构建产物，源码与版权归 DeepSeek Harness 官方所有。
           EOF
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist/*.dmg dist/SHA256SUMS.txt --clobber
-          else
-            # 不要加 --target <SHA>：若该提交改过 .github/workflows 且已不是任何分支/tag 的头（例如构建期间 main 又有了新提交），
-            # Release API 会要求令牌有 workflows: write 权限，而 GITHUB_TOKEN 无法授予，报 403 Resource not accessible by integration。
-            # 不带 --target 时 GitHub 会自动在发布时的默认分支 HEAD 上创建 tag。
-            args=(release create "$RELEASE_TAG" dist/*.dmg dist/SHA256SUMS.txt
-              --title "v${VERSION} · macOS Intel (x86_64)"
-              --notes-file release-notes.md)
-            if [[ "$VERSION" == *-* ]]; then
-              args+=(--prerelease)
-            else
-              args+=(--latest)
-            fi
-            gh "${args[@]}"
-          fi
+          release_state="$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null || true)"
+          case "$release_state" in
+            false)
+              gh release upload "$RELEASE_TAG" dist/*.dmg dist/SHA256SUMS.txt --clobber
+              ;;
+            *)
+              if [[ "$release_state" == "true" ]]; then
+                # 上次发布在附件上传完成前被中断时，会留下同名草稿 Release；只读令牌的 discover 看不到草稿，
+                # 该版本会被反复重选构建。若直接 gh release upload 只会给草稿补附件、不会转正成正式 Release，
+                # 所以这里先删掉残留草稿，再按正常流程重新创建并发布，避免草稿永久滞留、版本每天重打。
+                draft_id="$(gh release view "$RELEASE_TAG" --json databaseId --jq '.databaseId')"
+                echo "Deleting leftover draft release ${draft_id} for ${RELEASE_TAG}"
+                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${draft_id}"
+              fi
+              # 不要加 --target <SHA>：若该提交改过 .github/workflows 且已不是任何分支/tag 的头（例如构建期间 main 又有了新提交），
+              # Release API 会要求令牌有 workflows: write 权限，而 GITHUB_TOKEN 无法授予，报 403 Resource not accessible by integration。
+              # 不带 --target 时 GitHub 会自动在发布时的默认分支 HEAD 上创建 tag。
+              args=(release create "$RELEASE_TAG" dist/*.dmg dist/SHA256SUMS.txt
+                --title "v${VERSION} · macOS Intel (x86_64)"
+                --notes-file release-notes.md)
+              if [[ "$VERSION" == *-* ]]; then
+                args+=(--prerelease)
+              else
+                args+=(--latest)
+              fi
+              gh "${args[@]}"
+              # 发布后确认已是正式 Release；若仍是草稿必须让任务失败，否则 tracker 会把该版本当成已发布完成。
+              published_state="$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')"
+              if [[ "$published_state" != "false" ]]; then
+                echo "::error::Release ${RELEASE_TAG} is still a draft after gh release create"
+                exit 1
+              fi
+              ;;
+          esac
           echo "Release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
