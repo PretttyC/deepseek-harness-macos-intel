@@ -1,0 +1,43 @@
+name: Release token probe (temporary)
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  probe:
+    name: Verify release creation with GITHUB_TOKEN
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PROBE_TAG: release-probe-tmp
+    steps:
+      - name: "1. Old way with --target SHA (expected to be rejected)"
+        run: |
+          set -uo pipefail
+          if gh release create "$PROBE_TAG-old" --target "$GITHUB_SHA" --notes "probe" --draft; then
+            echo "UNEXPECTED: --target succeeded under GITHUB_TOKEN"
+            gh release delete "$PROBE_TAG-old" --yes || true
+          else
+            echo "CONFIRMED: --target <SHA> refused under GITHUB_TOKEN"
+          fi
+
+      - name: "2. New way: tag ref first, then release without --target"
+        run: |
+          set -euo pipefail
+          echo "probe $(date -u +%FT%TZ)" > probe.txt
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/${PROBE_TAG}" -f sha="$GITHUB_SHA" >/dev/null
+          gh release create "$PROBE_TAG" probe.txt --title "release probe" --notes "temporary probe" --draft
+          gh release view "$PROBE_TAG" --json tagName,isDraft,url
+          gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PROBE_TAG}" --jq '{ref, sha: .object.sha, type: .object.type}'
+
+      - name: "3. Cleanup probe release and tag"
+        if: always()
+        run: |
+          gh release delete "$PROBE_TAG" --yes || true
+          gh release delete "$PROBE_TAG-old" --yes || true
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PROBE_TAG}" || true
