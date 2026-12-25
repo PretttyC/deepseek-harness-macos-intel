@@ -2,12 +2,65 @@ name: Release token probe (temporary)
 
 on:
   workflow_dispatch:
+    inputs:
+      target_sha:
+        description: '旧提交 SHA（改过 workflow 且已无分支/tag 引用）'
+        required: true
+        type: string
+        default: '1f4ba5c1f99fa0ac06cf7502ca91b345b009edd1'
 
 permissions: {}
 
 jobs:
-  called:
-    name: Create release from a called reusable workflow
+  probe:
+    name: Reproduce 403 and verify tag-first fix
+    runs-on: ubuntu-latest
     permissions:
       contents: write
-    uses: ./.github/workflows/zz-release-probe-called.yml
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_SHA: ${{ inputs.target_sha }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: "0. Show what the target SHA changed and that no tag exists"
+        run: |
+          set -euo pipefail
+          echo "target: ${TARGET_SHA}"
+          gh api "repos/${GITHUB_REPOSITORY}/commits/${TARGET_SHA}" \
+            --jq '"\(.sha) \(.commit.message | split("\n")[0])", (.files[] | "  changed: \(.filename)")'
+          if gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/release-probe-tagged" --jq 'length' | grep -qx 0; then
+            echo "tag release-probe-tagged does not exist yet"
+          else
+            echo "unexpected pre-existing probe tag"; exit 1
+          fi
+
+      - name: "1. Old way: --target <old SHA> with no ref (expected 403)"
+        run: |
+          set -uo pipefail
+          echo probe > probe.txt
+          if gh release create release-probe-untagged probe.txt --title "probe old" --notes "temporary probe" --target "$TARGET_SHA" --prerelease; then
+            echo "RESULT-OLD: succeeded"
+          else
+            echo "RESULT-OLD: failed"
+          fi
+
+      - name: "2. New way: tag at old SHA first, then release without --target"
+        run: |
+          set -euo pipefail
+          probe_file="probe-release-asset.txt"
+          echo "probe $(date -u +%FT%TZ)" > "$probe_file"
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/release-probe-tagged" -f sha="$TARGET_SHA" >/dev/null
+          gh release create release-probe-tagged "$probe_file" --title "probe new" --notes "temporary probe" --prerelease
+          gh release view release-probe-tagged --json tagName,isDraft,url
+          gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/release-probe-tagged" --jq '{ref, sha: .object.sha, type: .object.type}'
+
+      - name: "3. Cleanup probe releases and tags"
+        if: always()
+        run: |
+          gh release delete release-probe-tagged --yes || true
+          gh release delete release-probe-untagged --yes || true
+          gh release delete release-probe-tmp --yes || true
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/release-probe-tagged" || true
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/release-probe-untagged" || true
