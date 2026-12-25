@@ -1,0 +1,169 @@
+name: Build macOS Intel (x86_64) desktop
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'DeepSeek Harness 官方仓库的 tag 或分支（如 dsh-v0.4.0-alpha.1）'
+        required: true
+        type: string
+        default: 'dsh-v0.4.0-alpha.1'
+      make_release:
+        description: '构建成功后创建 GitHub Release 并附上 DMG'
+        required: false
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      source_ref:
+        description: 'DeepSeek Harness 官方仓库的 tag（如 dsh-v0.4.0-alpha.1）'
+        required: true
+        type: string
+      make_release:
+        description: '构建成功后创建 GitHub Release 并附上 DMG'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-intel-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Package unsigned x64 DMG
+    runs-on: macos-15-intel
+    timeout-minutes: 360
+    steps:
+      - name: Checkout release repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '24.24.0'
+
+      - name: Install pnpm
+        run: |
+          set -euo pipefail
+          npm install --global pnpm@11.28.5 --no-audit --no-fund
+          pnpm --version
+
+      - name: Checkout DeepSeek Harness source
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          mkdir -p source
+          cd source
+          git init -q
+          git remote add origin https://github.com/deepseek-ai/deepseek-harness.git
+          git fetch --depth 1 origin "$SOURCE_REF"
+          git checkout -q FETCH_HEAD
+          echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Resolve version
+        id: meta
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./source/package.json').version")"
+          if [[ ! "$version" =~ ^[0-9A-Za-z][0-9A-Za-z.+-]*$ ]]; then
+            echo "::error::Unexpected version in source/package.json: $version"
+            exit 1
+          fi
+          {
+            echo "VERSION=$version"
+            echo "RELEASE_TAG=dsh-v$version"
+            echo "SHORT_COMMIT=${SOURCE_COMMIT:0:12}"
+          } >> "$GITHUB_ENV"
+          echo "Version: $version (source commit $SOURCE_COMMIT)"
+
+      - name: Runner info
+        run: |
+          sw_vers
+          uname -m
+          node --version
+          pnpm --version
+          df -h /
+
+      - name: Install dependencies
+        working-directory: source
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate unsigned packaging configuration
+        working-directory: source
+        run: pnpm run package:desktop:mac:x64:unsigned --check
+
+      - name: Package unsigned x64 DMG
+        working-directory: source
+        run: pnpm run package:desktop:mac:x64:unsigned
+
+      - name: Collect artifacts
+        run: |
+          set -eo pipefail
+          artifacts_dir="source/apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts"
+          find "$artifacts_dir" -maxdepth 2 -type f -print
+          dmg="$(find "$artifacts_dir" -maxdepth 1 -type f -name '*.dmg' -print)"
+          if [[ -z "$dmg" || "$dmg" == *$'\n'* ]]; then
+            echo "::error::Expected exactly one DMG in $artifacts_dir"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$dmg" "dist/$(basename "$dmg")"
+          cd dist
+          shasum -a 256 "$(basename "$dmg")" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: deepseek-harness-${{ env.VERSION }}-mac-x64-unsigned
+          path: |
+            dist/*.dmg
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+      - name: Create or update GitHub Release
+        if: inputs.make_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          DeepSeek Harness ${VERSION} 的 macOS Intel（x86_64）桌面版，由 GitHub Actions 基于官方源码自动构建。
+
+          - 上游源码：deepseek-ai/deepseek-harness @ ${SOURCE_REF}（提交 ${SHORT_COMMIT}）
+          - 构建命令：pnpm run package:desktop:mac:x64:unsigned
+          - 签名状态：ad-hoc 本地签名，未做 Apple Developer ID 签名与公证
+
+          ## 安装
+
+          1. 下载 deepseek-harness-${VERSION}-mac-x64-unsigned.dmg，可用 SHA256SUMS.txt 校验完整性
+          2. 打开 DMG，将 DeepSeek Harness 拖入「应用程序」
+          3. 首次启动若提示无法验证开发者：到「系统设置 → 隐私与安全性」点「仍要打开」，或右键 App 选择「打开」
+
+          本仓库仅发布构建产物，源码与版权归 DeepSeek Harness 官方所有。
+          EOF
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/*.dmg dist/SHA256SUMS.txt --clobber
+          else
+            args=(release create "$RELEASE_TAG" dist/*.dmg dist/SHA256SUMS.txt
+              --title "v${VERSION} · macOS Intel (x86_64)"
+              --notes-file release-notes.md
+              --target "$GITHUB_SHA")
+            if [[ "$VERSION" == *-* ]]; then
+              args+=(--prerelease)
+            else
+              args+=(--latest)
+            fi
+            gh "${args[@]}"
+          fi
+          echo "Release: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
