@@ -155,13 +155,9 @@ jobs:
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" dist/*.dmg dist/SHA256SUMS.txt --clobber
           else
-            # 带 --target <SHA> 创建 Release 时，若该提交改过 .github/workflows 文件，GitHub 要求令牌有
-            # workflows: write 权限（GITHUB_TOKEN 无法授予，报 403 Resource not accessible by integration）。
-            # 因此先把 tag 直接打到本次构建的提交上，再让 gh 引用已存在的 tag 创建 Release（不带 --target）。
-            if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
-              gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-                -f ref="refs/tags/${RELEASE_TAG}" -f sha="$GITHUB_SHA" >/dev/null
-            fi
+            # 不要加 --target <SHA>：若该提交改过 .github/workflows 且已不是任何分支/tag 的头（例如构建期间 main 又有了新提交），
+            # Release API 会要求令牌有 workflows: write 权限，而 GITHUB_TOKEN 无法授予，报 403 Resource not accessible by integration。
+            # 不带 --target 时 GitHub 会自动在发布时的默认分支 HEAD 上创建 tag。
             args=(release create "$RELEASE_TAG" dist/*.dmg dist/SHA256SUMS.txt
               --title "v${VERSION} · macOS Intel (x86_64)"
               --notes-file release-notes.md)
